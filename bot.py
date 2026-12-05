@@ -11535,7 +11535,7 @@ async def cb_b3txt_stop(callback: types.CallbackQuery):
 #  FEEDBACK  /f
 # ══════════════════════════════════════════════════════════════════════════════
 
-FEEDBACK_GROUP_ID = -1004298948182
+FEEDBACK_GROUP_ID = -1004393227897
 
 _FB_EMOJIS = [
     E["star"], E["gem"], E["rocket"], E["sparkle"], E["bolt"],
