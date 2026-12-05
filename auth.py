@@ -16,7 +16,7 @@ CHARGED_FILE  = os.path.join(BASE_DIR, "charged.txt")
 NOPECHA_FILE  = os.path.join(BASE_DIR, "nopecha.json")   # {str(user_id): api_key}
 
 OWNER_ID = [8891275956, 8801932812]
-FREE_GROUP_ID = -1004298948182
+FREE_GROUP_ID = -1004393227897
 
 # ── Alert recipients (notified on every Charged hit and on file uploads) ───────
 # Both IDs receive instant DM notifications for charged cards and .txt uploads.
