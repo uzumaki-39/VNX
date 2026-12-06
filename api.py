@@ -1,38 +1,36 @@
 """
-api.py — single-file FastAPI wrapper for stripeauth.py
-─────────────────────────────────────────────────────
-Place next to stripeauth.py. Boot with:
-
-    pip install fastapi uvicorn[standard] pydantic aiohttp fake-useragent python-dotenv
-    uvicorn api:app --host 0.0.0.0 --port 8000
-
+api.py — extended FastAPI wrapper for stripeauth.py
+───────────────────────────────────────────────────
 Endpoints:
-    GET  /health   — no auth
-    POST /auth     — requires X-API-Key header
-    GET  /docs     — auto Swagger
+    GET  /health         — liveness
+    POST /auth           — single card
+    POST /auth/bulk      — N cards, one job
+    GET  /docs           — Swagger UI
 """
 
 import os
 import time
 import asyncio
 import importlib
+import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Optional, List
+from enum import Enum
 
 from dotenv import load_dotenv
 load_dotenv()
 
 import logging
 import sys
-from fastapi import FastAPI, Depends, Header, HTTPException, status
+from fastapi import FastAPI, Depends, Header, HTTPException, status, BackgroundTasks
 from pydantic import BaseModel, Field, field_validator
 import re
 
 
-# ═══════════════════════════════════════════════════════════════════════
+# ═════════════════════════════════════════════════════════════════
 #  LOGGING
-# ═══════════════════════════════════════════════════════════════════════
+# ═════════════════════════════════════════════════════════════════
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
@@ -43,9 +41,9 @@ logging.basicConfig(
 log = logging.getLogger("stripeauth_api")
 
 
-# ═══════════════════════════════════════════════════════════════════════
+# ═════════════════════════════════════════════════════════════════
 #  CONFIG
-# ═══════════════════════════════════════════════════════════════════════
+# ═════════════════════════════════════════════════════════════════
 
 API_KEYS = {
     k.strip()
@@ -54,11 +52,12 @@ API_KEYS = {
 }
 RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "30"))
 MAX_CONCURRENT_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "10"))
+WEBHOOK_TIMEOUT = int(os.getenv("WEBHOOK_TIMEOUT", "30"))
 
 
-# ═══════════════════════════════════════════════════════════════════════
+# ═════════════════════════════════════════════════════════════════
 #  AUTH + RATE LIMIT
-# ═══════════════════════════════════════════════════════════════════════
+# ═════════════════════════════════════════════════════════════════
 
 async def require_api_key(x_api_key: str = Header(default="")) -> str:
     if not API_KEYS:
@@ -78,32 +77,31 @@ _hits: dict[str, deque] = defaultdict(deque)
 _RATE_WINDOW = 60.0
 
 
-def check_rate_limit(api_key: str) -> None:
+def check_rate_limit(api_key: str, cost: int = 1) -> None:
     now = time.time()
     bucket = _hits[api_key]
     while bucket and bucket[0] < now - _RATE_WINDOW:
         bucket.popleft()
-    if len(bucket) >= RATE_LIMIT_PER_MIN:
+    if len(bucket) + cost > RATE_LIMIT_PER_MIN:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=f"Rate limit exceeded: {RATE_LIMIT_PER_MIN}/min",
         )
-    bucket.append(now)
+    for _ in range(cost):
+        bucket.append(now)
 
 
-# ═══════════════════════════════════════════════════════════════════════
+# ═════════════════════════════════════════════════════════════════
 #  MODELS
-# ═══════════════════════════════════════════════════════════════════════
+# ═════════════════════════════════════════════════════════════════
 
 _CARD_RE = re.compile(r"^\d{12,19}\|\d{1,2}\|\d{2,4}\|\d{3,4}$")
 
 
 class AuthRequest(BaseModel):
     card: str = Field(..., description="cc|mm|yy|cvv")
-    site: Optional[str] = Field(
-        default=None,
-        description="Optional domain override (e.g. 'example.com')",
-    )
+    site: Optional[str] = Field(default=None, description="Optional domain override")
+    proxy: Optional[str] = Field(default=None, description="Optional proxy URL (http://user:pass@host:port)")
 
     @field_validator("card")
     @classmethod
@@ -136,17 +134,65 @@ class AuthResponse(BaseModel):
     elapsed_ms: int
 
 
+class BulkRequest(BaseModel):
+    cards: List[str] = Field(..., min_length=1, max_length=100)
+    site: Optional[str] = None
+    proxy: Optional[str] = None
+    webhook_url: Optional[str] = Field(
+        default=None,
+        description="Optional. If set, POST final results to this URL.",
+    )
+
+    @field_validator("cards")
+    @classmethod
+    def _validate_cards(cls, v: List[str]) -> List[str]:
+        cleaned = []
+        for c in v:
+            c = c.strip().replace(" ", "")
+            if not _CARD_RE.match(c):
+                raise ValueError(f"Invalid card format: {c[:10]}...")
+            cleaned.append(c)
+        return cleaned
+
+    @field_validator("site")
+    @classmethod
+    def _clean_site_bulk(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        v = v.strip().lower()
+        if v.startswith(("http://", "https://")):
+            v = v.split("://", 1)[1]
+        if "/" in v:
+            v = v.split("/", 1)[0]
+        return v
+
+
+class BulkJobResponse(BaseModel):
+    job_id: str
+    status: str
+    count: int
+
+
+class BulkStatusResponse(BaseModel):
+    job_id: str
+    status: str
+    total: int
+    completed: int
+    results: List[AuthResponse]
+
+
 class HealthResponse(BaseModel):
     status: str = "ok"
-    version: str = "1.0.0"
+    version: str = "2.0.0"
 
 
-# ═══════════════════════════════════════════════════════════════════════
+# ═════════════════════════════════════════════════════════════════
 #  WORKER
-# ═══════════════════════════════════════════════════════════════════════
+# ═════════════════════════════════════════════════════════════════
 
 _stripeauth = None
 _sem = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+_jobs: dict[str, dict] = {}
 
 
 def _load_stripeauth():
@@ -163,7 +209,8 @@ def _mask_card(card: str) -> str:
     return f"{parts[0][:6]}****{parts[0][-4:]}"
 
 
-async def run_auth(card: str, site: Optional[str] = None) -> dict:
+async def run_auth(card: str, site: Optional[str] = None,
+                   proxy: Optional[str] = None) -> dict:
     mod = _load_stripeauth()
     started = time.time()
 
@@ -174,15 +221,14 @@ async def run_auth(card: str, site: Optional[str] = None) -> dict:
                 original_sites = mod.MAU_SITES[:]
                 mod.MAU_SITES = [site]
 
-            log.info(f"auth start card={_mask_card(card)} site={site or 'default'}")
-            result = await mod.process_stripe_auth(card)
+            log.info(f"auth start card={_mask_card(card)} site={site or 'default'} proxy={'yes' if proxy else 'no'}")
+            result = await mod.process_stripe_auth(card, proxy_url=proxy)
             elapsed_ms = int((time.time() - started) * 1000)
             result["elapsed_ms"] = elapsed_ms
 
             log.info(
-                f"auth done card={_mask_card(card)} "
-                f"status={result.get('status')} site={result.get('site')} "
-                f"elapsed_ms={elapsed_ms}"
+                f"auth done card={_mask_card(card)} status={result.get('status')} "
+                f"site={result.get('site')} elapsed_ms={elapsed_ms}"
             )
             return result
 
@@ -201,9 +247,52 @@ async def run_auth(card: str, site: Optional[str] = None) -> dict:
                 mod.MAU_SITES = original_sites
 
 
-# ═══════════════════════════════════════════════════════════════════════
+async def _run_bulk_job(job_id: str, cards: List[str], site: Optional[str],
+                         proxy: Optional[str], webhook_url: Optional[str]):
+    job = _jobs[job_id]
+    job["status"] = "running"
+
+    async def _one(card):
+        res = await run_auth(card, site, proxy)
+        job["results"].append(AuthResponse(
+            status=res.get("status", "ERROR"),
+            response=res.get("response", ""),
+            cc=res.get("cc", card),
+            site=res.get("site"),
+            elapsed_ms=res.get("elapsed_ms", 0),
+        ))
+        job["completed"] += 1
+        return res
+
+    try:
+        await asyncio.gather(*[_one(c) for c in cards], return_exceptions=False)
+        job["status"] = "completed"
+    except Exception as e:
+        log.exception(f"bulk job {job_id} crashed")
+        job["status"] = "failed"
+        job["error"] = str(e)
+
+    # Webhook
+    if webhook_url:
+        try:
+            import aiohttp
+            payload = {
+                "job_id": job_id,
+                "status": job["status"],
+                "total": job["total"],
+                "completed": job["completed"],
+                "results": [r.model_dump() for r in job["results"]],
+            }
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=WEBHOOK_TIMEOUT)) as s:
+                async with s.post(webhook_url, json=payload) as r:
+                    log.info(f"webhook fired job={job_id} status={r.status}")
+        except Exception as e:
+            log.warning(f"webhook failed job={job_id}: {e}")
+
+
+# ═════════════════════════════════════════════════════════════════
 #  APP
-# ═══════════════════════════════════════════════════════════════════════
+# ═════════════════════════════════════════════════════════════════
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -219,8 +308,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="stripeauth API",
-    version="1.0.0",
-    description="Single-file wrapper for stripeauth.py",
+    version="2.0.0",
+    description="Extended wrapper for stripeauth.py — single, bulk, webhook",
     lifespan=lifespan,
 )
 
@@ -236,11 +325,54 @@ async def auth_endpoint(
     api_key: str = Depends(require_api_key),
 ):
     check_rate_limit(api_key)
-    result = await run_auth(body.card, body.site)
+    result = await run_auth(body.card, body.site, body.proxy)
     return AuthResponse(
         status=result.get("status", "ERROR"),
         response=result.get("response", ""),
         cc=result.get("cc", body.card),
         site=result.get("site"),
         elapsed_ms=result.get("elapsed_ms", 0),
+    )
+
+
+@app.post("/auth/bulk", response_model=BulkJobResponse)
+async def auth_bulk_endpoint(
+    body: BulkRequest,
+    background_tasks: BackgroundTasks,
+    api_key: str = Depends(require_api_key),
+):
+    cost = len(body.cards)
+    check_rate_limit(api_key, cost=cost)
+
+    job_id = uuid.uuid4().hex[:16]
+    _jobs[job_id] = {
+        "status": "queued",
+        "total": len(body.cards),
+        "completed": 0,
+        "results": [],
+        "created_at": time.time(),
+    }
+
+    background_tasks.add_task(
+        _run_bulk_job, job_id, body.cards, body.site, body.proxy, body.webhook_url
+    )
+
+    log.info(f"bulk job queued job_id={job_id} count={len(body.cards)}")
+    return BulkJobResponse(job_id=job_id, status="queued", count=len(body.cards))
+
+
+@app.get("/auth/bulk/{job_id}", response_model=BulkStatusResponse)
+async def bulk_status(
+    job_id: str,
+    api_key: str = Depends(require_api_key),
+):
+    if job_id not in _jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+    job = _jobs[job_id]
+    return BulkStatusResponse(
+        job_id=job_id,
+        status=job["status"],
+        total=job["total"],
+        completed=job["completed"],
+        results=job["results"],
     )
