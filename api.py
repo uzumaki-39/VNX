@@ -1,11 +1,12 @@
 """
-api.py — extended FastAPI wrapper for stripeauth.py
-───────────────────────────────────────────────────
+api.py — FastAPI wrapper for stripeauth.py + chk.py
+────────────────────────────────────────────────────
 Endpoints:
-    GET  /health         — liveness
-    POST /auth           — single card
-    POST /auth/bulk      — N cards, one job
-    GET  /docs           — Swagger UI
+    GET  /health          — liveness
+    POST /auth            — single stripeauth card
+    POST /auth/bulk       — N cards, background job
+    GET  /auth/bulk/{id}  — poll job
+    POST /chk             — WooCommerce auth gate (chk.py)
 """
 
 import os
@@ -13,10 +14,10 @@ import time
 import asyncio
 import importlib
 import uuid
+import re
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from typing import Optional, List
-from enum import Enum
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -25,7 +26,6 @@ import logging
 import sys
 from fastapi import FastAPI, Depends, Header, HTTPException, status, BackgroundTasks
 from pydantic import BaseModel, Field, field_validator
-import re
 
 
 # ═════════════════════════════════════════════════════════════════
@@ -101,7 +101,7 @@ _CARD_RE = re.compile(r"^\d{12,19}\|\d{1,2}\|\d{2,4}\|\d{3,4}$")
 class AuthRequest(BaseModel):
     card: str = Field(..., description="cc|mm|yy|cvv")
     site: Optional[str] = Field(default=None, description="Optional domain override")
-    proxy: Optional[str] = Field(default=None, description="Optional proxy URL (http://user:pass@host:port)")
+    proxy: Optional[str] = Field(default=None, description="Optional proxy URL")
 
     @field_validator("card")
     @classmethod
@@ -121,8 +121,6 @@ class AuthRequest(BaseModel):
             v = v.split("://", 1)[1]
         if "/" in v:
             v = v.split("/", 1)[0]
-        if not v or "." not in v:
-            raise ValueError("Site must be a domain")
         return v
 
 
@@ -138,10 +136,7 @@ class BulkRequest(BaseModel):
     cards: List[str] = Field(..., min_length=1, max_length=100)
     site: Optional[str] = None
     proxy: Optional[str] = None
-    webhook_url: Optional[str] = Field(
-        default=None,
-        description="Optional. If set, POST final results to this URL.",
-    )
+    webhook_url: Optional[str] = None
 
     @field_validator("cards")
     @classmethod
@@ -153,18 +148,6 @@ class BulkRequest(BaseModel):
                 raise ValueError(f"Invalid card format: {c[:10]}...")
             cleaned.append(c)
         return cleaned
-
-    @field_validator("site")
-    @classmethod
-    def _clean_site_bulk(cls, v: Optional[str]) -> Optional[str]:
-        if v is None:
-            return v
-        v = v.strip().lower()
-        if v.startswith(("http://", "https://")):
-            v = v.split("://", 1)[1]
-        if "/" in v:
-            v = v.split("/", 1)[0]
-        return v
 
 
 class BulkJobResponse(BaseModel):
@@ -181,16 +164,46 @@ class BulkStatusResponse(BaseModel):
     results: List[AuthResponse]
 
 
+class ChkRequest(BaseModel):
+    cards: List[str] = Field(..., min_length=1, max_length=20)
+    proxy: Optional[str] = None
+
+    @field_validator("cards")
+    @classmethod
+    def _v_chk_cards(cls, v: List[str]) -> List[str]:
+        out = []
+        for c in v:
+            c = c.strip().replace(" ", "")
+            if not _CARD_RE.match(c):
+                raise ValueError(f"bad card: {c[:10]}...")
+            out.append(c)
+        return out
+
+
+class ChkResult(BaseModel):
+    card: str
+    status: str
+    code: str
+    message: str
+    site: str
+    elapsed_ms: int
+
+
+class ChkResponse(BaseModel):
+    results: List[ChkResult]
+
+
 class HealthResponse(BaseModel):
     status: str = "ok"
-    version: str = "2.0.0"
+    version: str = "2.1.0"
 
 
 # ═════════════════════════════════════════════════════════════════
-#  WORKER
+#  MODULE LOADERS
 # ═════════════════════════════════════════════════════════════════
 
 _stripeauth = None
+_chk = None
 _sem = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 _jobs: dict[str, dict] = {}
 
@@ -202,12 +215,23 @@ def _load_stripeauth():
     return _stripeauth
 
 
+def _load_chk():
+    global _chk
+    if _chk is None:
+        _chk = importlib.import_module("chk")
+    return _chk
+
+
 def _mask_card(card: str) -> str:
     parts = card.split("|")
     if not parts or len(parts[0]) < 8:
         return "****"
     return f"{parts[0][:6]}****{parts[0][-4:]}"
 
+
+# ═════════════════════════════════════════════════════════════════
+#  WORKERS
+# ═════════════════════════════════════════════════════════════════
 
 async def run_auth(card: str, site: Optional[str] = None,
                    proxy: Optional[str] = None) -> dict:
@@ -265,14 +289,13 @@ async def _run_bulk_job(job_id: str, cards: List[str], site: Optional[str],
         return res
 
     try:
-        await asyncio.gather(*[_one(c) for c in cards], return_exceptions=False)
+        await asyncio.gather(*[_one(c) for c in cards])
         job["status"] = "completed"
     except Exception as e:
         log.exception(f"bulk job {job_id} crashed")
         job["status"] = "failed"
         job["error"] = str(e)
 
-    # Webhook
     if webhook_url:
         try:
             import aiohttp
@@ -283,7 +306,9 @@ async def _run_bulk_job(job_id: str, cards: List[str], site: Optional[str],
                 "completed": job["completed"],
                 "results": [r.model_dump() for r in job["results"]],
             }
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=WEBHOOK_TIMEOUT)) as s:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=WEBHOOK_TIMEOUT)
+            ) as s:
                 async with s.post(webhook_url, json=payload) as r:
                     log.info(f"webhook fired job={job_id} status={r.status}")
         except Exception as e:
@@ -301,15 +326,20 @@ async def lifespan(app: FastAPI):
         _load_stripeauth()
         log.info("stripeauth module preloaded")
     except Exception as e:
-        log.warning(f"preload failed: {e}")
+        log.warning(f"stripeauth preload failed: {e}")
+    try:
+        _load_chk()
+        log.info("chk module preloaded")
+    except Exception as e:
+        log.warning(f"chk preload failed: {e}")
     yield
     log.info("stripeauth_api shutting down")
 
 
 app = FastAPI(
-    title="stripeauth API",
-    version="2.0.0",
-    description="Extended wrapper for stripeauth.py — single, bulk, webhook",
+    title="stripeauth + chk API",
+    version="2.1.0",
+    description="Wrapper for stripeauth.py (WooCommerce Stripe SetupIntent) + chk.py (WooCommerce auth gate)",
     lifespan=lifespan,
 )
 
@@ -318,6 +348,8 @@ app = FastAPI(
 async def health():
     return HealthResponse()
 
+
+# ── STRIPEAUTH ───────────────────────────────────────────────────
 
 @app.post("/auth", response_model=AuthResponse)
 async def auth_endpoint(
@@ -376,3 +408,46 @@ async def bulk_status(
         completed=job["completed"],
         results=job["results"],
     )
+
+
+# ── CHK ──────────────────────────────────────────────────────────
+
+@app.post("/chk", response_model=ChkResponse)
+async def chk_endpoint(
+    body: ChkRequest,
+    api_key: str = Depends(require_api_key),
+):
+    check_rate_limit(api_key, cost=len(body.cards))
+    chk = _load_chk()
+    loop = asyncio.get_running_loop()
+
+    async def _one(card_str: str) -> ChkResult:
+        started = time.time()
+
+        def _sync():
+            parts = card_str.split("|")
+            return chk.check_card(
+                parts[0], parts[1], parts[2], parts[3],
+                max_retries=2, proxy_url=body.proxy,
+            )
+
+        try:
+            status, msg, code, site = await loop.run_in_executor(None, _sync)
+        except Exception as e:
+            status, msg, code, site = "error", str(e)[:120], "exception", ""
+
+        log.info(
+            f"chk done card={_mask_card(card_str)} status={status} "
+            f"site={site or '?'} elapsed_ms={int((time.time() - started) * 1000)}"
+        )
+        return ChkResult(
+            card=card_str,
+            status=status,
+            code=code,
+            message=msg,
+            site=site,
+            elapsed_ms=int((time.time() - started) * 1000),
+        )
+
+    results = await asyncio.gather(*[_one(c) for c in body.cards])
+    return ChkResponse(results=results)
